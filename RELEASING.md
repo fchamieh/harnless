@@ -1,6 +1,6 @@
 # Releasing harnless
 
-A release is five things: a version bump, a pair of commits, a tag, two binaries in `dist/`,
+A release is five things: a version bump, a pair of commits, a tag, three binaries in `dist/`,
 and one notes file. `dist/` is gitignored, so only the commits and the tag land in the repo.
 
 Short form:
@@ -8,8 +8,9 @@ Short form:
 1. Bump `VERSION` in `harnless_core/config.py`
 2. Commit the work, then commit the bump alone as `release: X.Y.Z`; tag `vX.Y.Z`
 3. `python tests.py` (with the right git on PATH)
-4. `python build.py` + `python build.py --target linux` → rename the two artifacts
-5. Verify both binaries; run the suite in the builder container
+4. `python build.py` (Windows), `python build.py --target linux`, and
+   `.build-venv/bin/python build.py` (macOS arm64) → rename the three artifacts
+5. Verify all three binaries; run the suite in the builder container
 6. Write `dist/RELEASE-X.Y.Z.md`; delete the scratch files
 
 ## 1. Pick the version
@@ -29,7 +30,9 @@ Short form:
 ## 3. Test before building
 
 `python tests.py` — about a minute; the expected result on the Windows host is
-`OK (skipped=8)` (the pty/raw-mode/TTY and Linux-shell tests).
+`OK (skipped=8)` (the pty/raw-mode/TTY and Linux-shell tests). On the macOS host it is
+`OK (skipped=4)` — the Windows/PowerShell-only tests — but only with a `python` on PATH
+(macOS ships `python3` only, and the shell tests invoke `python`); see the shim in §7.
 
 **Gotcha — which git is on PATH.** `TestGitignoreAgainstGit` diffs harnless's engine against
 the *installed* git. This machine has two gits: cmder's 2.45.1
@@ -47,9 +50,20 @@ $env:PATH = "C:\Program Files\Git\cmd;" + $env:PATH
 - **Windows**: `python build.py` → `dist/harnless.exe` (Nuitka onefile, MSVC `cl`).
 - **Linux**: `python build.py --target linux` → `dist/harnless`, cross-built in the
   `harnless-builder` image (built once with `podman build -t harnless-builder .`).
+- **macOS (arm64)**: on the Mac, `.build-venv/bin/python build.py` → `dist/harnless`
+  (Nuitka onefile, `clang`). The system `/usr/bin/python3` is 3.9 and has no Nuitka, so use
+  the venv interpreter. Nuitka never cross-compiles, so the build must run on an arm64 Mac
+  and the result is arm64 only.
 
-Both take a few minutes; run them in the background and poll the log. Nuitka's stdout is
+All three take a few minutes; run them in the background and poll the log. Nuitka's stdout is
 block-buffered when redirected, so an empty build log mid-build is normal.
+
+**Gotcha — macOS deployment floor.** Nuitka takes the minimum macOS version from the Python
+it compiles against (`otool -l` on the interpreter), not from `MACOSX_DEPLOYMENT_TARGET` —
+setting the variable changes nothing. The Homebrew `python@3.14` binary and all of its
+bundled extension modules are `minos 26.0`, so the current binary requires macOS 26+ on
+arm64. Building with a python.org or python-build-standalone Python would lower the floor if
+that ever matters.
 
 **Gotcha — podman machine.** The WSL machine is often stopped: `podman machine start`
 before the Linux build.
@@ -66,9 +80,15 @@ Copy-Item dist/harnless.exe dist/harnless-X.Y.Z-windows-amd64.exe
 Copy-Item dist/harnless     dist/harnless-X.Y.Z-linux-amd64
 ```
 
+On the Mac (the Linux binary is copied on the Windows host):
+
+```bash
+cp dist/harnless dist/harnless-X.Y.Z-macos-arm64
+```
+
 Leave the unversioned names (local dev builds) and the old versioned files in place.
 
-## 6. Verify both binaries
+## 6. Verify all three binaries
 
 For each:
 
@@ -87,18 +107,43 @@ podman run --rm -v "<repo>:/src" -w /src harnless-builder bash /src/verify.sh
 
 the repo mount makes `dist/` and any helper script visible inside.
 
+On macOS the binary runs directly on the build machine; additionally check it is the
+expected shape:
+
+```bash
+file dist/harnless            # Mach-O 64-bit executable arm64
+otool -l dist/harnless | grep minos   # 26.0 today — the deployment floor
+otool -L dist/harnless        # only /usr/lib/libSystem.B.dylib, no Homebrew paths
+```
+
 **Gotcha — CRLF scripts.** A bash script written on Windows is CRLF, and the container then
 fails in mangled ways (a trailing `\r` rides along with arguments — argparse reports
 "unrecognized arguments: `--version`" when it was really `--version\r`; `sleep` and `set`
 complain about invalid options). Convert the script to LF before running it.
 
-## 7. Container test run (for the notes table)
+## 7. Test runs for the notes table
+
+Container:
 
 ```powershell
 podman run --rm -v "<repo>:/src" -w /src harnless-builder python tests.py
 ```
 
 expected: `OK (skipped=4)` — the Windows/PowerShell-only tests.
+
+macOS host:
+
+```bash
+mkdir -p /tmp/harnless-shim
+ln -sf "$PWD/.build-venv/bin/python" /tmp/harnless-shim/python
+PATH="/tmp/harnless-shim:$PATH" .build-venv/bin/python tests.py
+```
+
+expected: `OK (skipped=4)`.
+
+**Gotcha — no `python` on macOS.** Without the shim the shell tests fail in bulk
+(17 failures, 1 error) with `/bin/sh: python: command not found`: the suite runs `python` in
+its shell tests, and macOS only provides `python3`.
 
 ## 8. Write `dist/RELEASE-X.Y.Z.md`
 
@@ -107,12 +152,14 @@ Follow the shape of the previous `RELEASE-*.md` files:
 - a one-paragraph intro: what changed since the last version;
 - one section per change: the complaint it answers, how it works, a sample of the output;
 - an **Artifacts** table: `file | size | sha256 | built with` — sizes from the filesystem,
-  hashes from `Get-FileHash -Algorithm SHA256`, the compiler line from the build log
-  (e.g. `Nuitka-Scons: Backend C compiler: cl (cl 14.5)`);
+  hashes from `Get-FileHash -Algorithm SHA256` on Windows and `shasum -a 256` on macOS, the
+  compiler line from the build log (e.g. `Nuitka-Scons: Backend C compiler: cl (cl 14.5)`,
+  `clang (clang 21.0.0)` for the macOS build);
 - a verification paragraph stating exactly what was run on each binary;
 - a **Tests** section: the total with the previous version's count in parentheses, then an
   environment table (builder container with its Python/git versions, Windows host with its
-  Python/git versions, and the skip counts with what they skip).
+  Python/git versions, the macOS host with its Python/Nuitka/clang/git versions, and the
+  skip counts with what they skip).
 
 ## 9. Clean up and final state
 
